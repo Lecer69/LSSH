@@ -6,7 +6,7 @@ pkgdesc="Simple SSH server manager"
 arch=('x86_64')
 url="https://github.com/Lecer69/LSSH"
 license=('Unlicense')
-depends=('openssh' 'dbus')
+depends=('openssh' 'rsync' 'dbus')
 makedepends=('cargo')
 options=('!debug')
 # pkgver, pkgrel and sha256sums are filled in by .github/workflows/aur.yml on release.

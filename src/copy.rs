@@ -1,14 +1,17 @@
 //! `lssh cp`: copy files over SFTP, with a progress bar.
 //!
-//! The transfer uses lssh's own SFTP client (the one behind the file
-//! panel) over a fresh ssh connection, so it can show exactly how many
-//! bytes have gone through.
+//! Downloads use lssh's own SFTP client (the one behind the file panel)
+//! over a fresh ssh connection, so it can show exactly how many bytes have
+//! gone through. Uploads go through rsync, which keeps partial files and
+//! picks them up again when a transfer is interrupted.
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{IsTerminal, Write};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -19,8 +22,18 @@ use crate::askpass::Askpass;
 use crate::files::{self, Item, human_size};
 use crate::out;
 use crate::proxy;
-use crate::sftp::{self, Sftp, StatusError};
-use crate::store::{Server, Store};
+use crate::sftp::{self, Sftp};
+use crate::store::{Server, Store, bracket_ipv6};
+
+/// Keepalives make a stalled connection fail instead of hanging.
+const SSH_KEEPALIVE: [&str; 6] = [
+    "-o",
+    "ConnectTimeout=10",
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=3",
+];
 
 /// Which way the files go.
 enum Direction<'a> {
@@ -60,14 +73,7 @@ pub fn cp(from: &str, to: &str, recursive: bool, use_proxy: bool) -> Result<()> 
     let mut ssh = Command::new("ssh");
     askpass.apply(&mut ssh);
     // Keepalives make a stalled connection fail instead of hanging.
-    ssh.args([
-        "-o",
-        "ConnectTimeout=10",
-        "-o",
-        "ServerAliveInterval=15",
-        "-o",
-        "ServerAliveCountMax=3",
-    ])
+    ssh.args(SSH_KEEPALIVE)
         .args(server.ssh_options())
         .args(&proxy_options);
     let mut sftp = Sftp::start(ssh, &server.target())
@@ -80,7 +86,13 @@ pub fn cp(from: &str, to: &str, recursive: bool, use_proxy: bool) -> Result<()> 
         Direction::Upload { local, remote } => plan_upload(&mut sftp, local, remote)?,
     };
     let upload = matches!(direction, Direction::Upload { .. });
-    let copied = transfer(&mut sftp, &plan, upload)?;
+    let copied = if upload {
+        // rsync opens its own connection; don't keep the SFTP one open.
+        drop(sftp);
+        upload_rsync(server, &askpass, &proxy_options, &plan)?
+    } else {
+        transfer(&mut sftp, &plan)?
+    };
 
     let mut summary = match copied.files {
         1 => human_size(copied.bytes),
@@ -201,7 +213,7 @@ struct Copied {
     elapsed: Duration,
 }
 
-fn transfer(sftp: &mut Sftp, plan: &[Item], upload: bool) -> Result<Copied> {
+fn transfer(sftp: &mut Sftp, plan: &[Item]) -> Result<Copied> {
     let total_files = plan.iter().filter(|i| !i.is_dir).count() as u64;
     let total_bytes = plan.iter().filter(|i| !i.is_dir).map(|i| i.size).sum();
     let mut bar = Bar::new(total_bytes, total_files);
@@ -210,38 +222,21 @@ fn transfer(sftp: &mut Sftp, plan: &[Item], upload: bool) -> Result<Copied> {
 
     for item in plan {
         if item.is_dir {
-            if upload {
-                if let Err(e) = sftp.mkdir(&item.remote)
-                    && !sftp.stat(&item.remote).is_ok_and(|a| a.is_dir())
-                {
-                    bar.clear();
-                    return Err(e.context(format!("cannot create {}", item.remote)));
-                }
-            } else {
-                fs::create_dir_all(&item.local)
-                    .with_context(|| format!("cannot create {}", item.local.display()))
-                    .inspect_err(|_| bar.clear())?;
-            }
+            fs::create_dir_all(&item.local)
+                .with_context(|| format!("cannot create {}", item.local.display()))
+                .inspect_err(|_| bar.clear())?;
             continue;
         }
 
         let name = sftp::file_name(&item.remote).to_string();
         bar.start_file(&name, files);
-        let result = if upload {
-            copy_up(sftp, item, &mut |done| {
-                bar.update(base + done);
-                true
-            })
-        } else {
-            copy_down(sftp, item, &mut |done| {
-                bar.update(base + done);
-                true
-            })
-        };
+        let result = copy_down(sftp, item, &mut |done| {
+            bar.update(base + done);
+            true
+        });
         if let Err(e) = result {
             bar.clear();
-            let verb = if upload { "uploading" } else { "downloading" };
-            return Err(e.context(format!("{verb} {name}")));
+            return Err(e.context(format!("downloading {name}")));
         }
         base += item.size;
         files += 1;
@@ -253,19 +248,6 @@ fn transfer(sftp: &mut Sftp, plan: &[Item], upload: bool) -> Result<Copied> {
         bytes: base,
         elapsed: bar.started.elapsed(),
     })
-}
-
-fn copy_up(sftp: &mut Sftp, item: &Item, progress: &mut dyn FnMut(u64) -> bool) -> Result<()> {
-    let mut file =
-        File::open(&item.local).with_context(|| format!("cannot open {}", item.local.display()))?;
-    let copied = sftp.upload(&mut file, item.size, &item.remote, item.mode, progress);
-    if let Err(e) = &copied
-        && e.downcast_ref::<StatusError>().is_some()
-    {
-        // Don't leave a half-written file on the server.
-        let _ = sftp.remove(&item.remote);
-    }
-    copied
 }
 
 fn copy_down(sftp: &mut Sftp, item: &Item, progress: &mut dyn FnMut(u64) -> bool) -> Result<()> {
@@ -286,6 +268,121 @@ fn copy_down(sftp: &mut Sftp, item: &Item, progress: &mut dyn FnMut(u64) -> bool
         }
     }
     Ok(())
+}
+
+/// How many times an interrupted upload is started again before giving up.
+/// Each try resumes from the partial file rsync kept.
+const UPLOAD_ATTEMPTS: u32 = 3;
+
+/// rsync exit codes worth retrying: I/O and connection errors, partial
+/// transfers, timeouts and ssh's own failures.
+fn resumable(code: Option<i32>) -> bool {
+    matches!(code, Some(10 | 12 | 23 | 24 | 30 | 35 | 255))
+}
+
+fn upload_rsync(
+    server: &Server,
+    askpass: &Askpass,
+    proxy_options: &[String],
+    plan: &[Item],
+) -> Result<Copied> {
+    let root = plan.first().context("nothing to upload")?;
+    let files = plan.iter().filter(|item| !item.is_dir).count() as u64;
+    let bytes = plan
+        .iter()
+        .filter(|item| !item.is_dir)
+        .map(|item| item.size)
+        .sum();
+    let started = Instant::now();
+    let mut attempt = 1;
+    loop {
+        let shell = rsync_shell(server, askpass, proxy_options);
+        let mut command = rsync_command(&shell, server, root);
+        command.envs(askpass.vars().iter().map(|(k, v)| (k, v)));
+        match command.status() {
+            Ok(status) if status.success() => break,
+            Ok(status) => {
+                if attempt >= UPLOAD_ATTEMPTS || !resumable(status.code()) {
+                    bail!(
+                        "could not upload {}: rsync failed ({status})",
+                        root.local.display()
+                    );
+                }
+                out::warn(format_args!(
+                    "upload interrupted; resuming from the partial file ({}/{UPLOAD_ATTEMPTS})",
+                    attempt + 1
+                ));
+            }
+            Err(e) => {
+                return Err(e)
+                    .context("cannot run rsync; uploads need it installed (e.g. pacman -S rsync)");
+            }
+        }
+        attempt += 1;
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    Ok(Copied {
+        files,
+        bytes,
+        elapsed: started.elapsed(),
+    })
+}
+
+fn rsync_command(shell: &str, server: &Server, root: &Item) -> Command {
+    let mut command = Command::new("rsync");
+    command
+        .arg("--partial")
+        .arg("--protect-args")
+        .arg("-rpt")
+        .arg("-e")
+        .arg(shell);
+    // rsync draws progress on stdout; send it to stderr so the copy keeps
+    // stdout clean. --partial keeps a failed transfer, so the retry resumes.
+    if !out::raw()
+        && std::io::stderr().is_terminal()
+        && let Ok(stderr) = std::io::stderr().as_fd().try_clone_to_owned()
+    {
+        command.stdout(Stdio::from(stderr));
+        command.arg("--info=progress2");
+    }
+    command.arg(source_arg(root));
+    command.arg(remote_spec(server, &root.remote));
+    command
+}
+
+/// The local side of the rsync copy. A folder loses its own name (a
+/// trailing slash), so its contents land in the target, like `cp -r`.
+fn source_arg(item: &Item) -> OsString {
+    let mut source = item.local.as_os_str().to_os_string();
+    if item.is_dir {
+        source.push("/");
+    }
+    source
+}
+
+fn remote_spec(server: &Server, remote: &str) -> String {
+    format!("{}@{}:{}", server.user, bracket_ipv6(&server.host), remote)
+}
+
+fn rsync_shell(server: &Server, askpass: &Askpass, proxy_options: &[String]) -> String {
+    let mut words: Vec<String> = ["ssh"]
+        .into_iter()
+        .chain(SSH_KEEPALIVE)
+        .map(String::from)
+        .collect();
+    words.extend(server.ssh_options());
+    words.extend(askpass.ssh_options());
+    words.extend(proxy_options.iter().cloned());
+    shell_words(&words)
+}
+
+/// Quote words for the shell rsync runs as its remote-shell command.
+fn shell_words(words: &[String]) -> String {
+    words
+        .iter()
+        .map(|word| format!("'{}'", word.replace('\'', r"'\''")))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// How often the bar is redrawn.
@@ -542,5 +639,53 @@ mod tests {
         assert_eq!(local_target(&dir_str, "x"), dir.join("x"));
         assert_eq!(local_target("new-name", "x"), PathBuf::from("new-name"));
         assert_eq!(local_target("newdir/", "x"), PathBuf::from("newdir/x"));
+    }
+
+    #[test]
+    fn rsync_upload_resumes_and_keeps_cp_shape() {
+        let server = Server::new("web", "root@10.0.0.1").unwrap();
+        let file = Item::file(PathBuf::from("/tmp/a b"), "/srv/a b".into(), 3, 0o644);
+        let args: Vec<String> = rsync_command("ssh", &server, &file)
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|arg| arg == "--partial"));
+        assert!(args.iter().any(|arg| arg == "--protect-args"));
+        assert_eq!(args[args.len() - 2], "/tmp/a b");
+        assert_eq!(args[args.len() - 1], "root@10.0.0.1:/srv/a b");
+
+        let dir = Item::dir(PathBuf::from("/tmp/site"), "/srv/www/site".into());
+        assert_eq!(source_arg(&dir), OsString::from("/tmp/site/"));
+        assert_eq!(source_arg(&file), OsString::from("/tmp/a b"));
+    }
+
+    #[test]
+    fn rsync_retries_connection_errors_only() {
+        for code in [10, 12, 23, 24, 30, 35, 255] {
+            assert!(resumable(Some(code)), "{code}");
+        }
+        for code in [1, 2, 5, 11, 20, 21, 22, 25] {
+            assert!(!resumable(Some(code)), "{code}");
+        }
+        assert!(!resumable(None));
+    }
+
+    #[test]
+    fn rsync_remote_spec_brackets_ipv6() {
+        let server = Server::new("web", "root@2001:db8::1").unwrap();
+        assert_eq!(remote_spec(&server, "/tmp/x"), "root@[2001:db8::1]:/tmp/x");
+    }
+
+    #[test]
+    fn rsync_shell_words_are_quoted() {
+        let words = vec![
+            "ssh".to_string(),
+            "IdentityFile=\"/home/me/my key\"".to_string(),
+            "it's".to_string(),
+        ];
+        assert_eq!(
+            shell_words(&words),
+            r#"'ssh' 'IdentityFile="/home/me/my key"' 'it'\''s'"#
+        );
     }
 }

@@ -403,7 +403,9 @@ pub const COMMANDS: &[Spec] = &[
         details: "One side is <server>:<path>, the other a local path; a relative remote path\n\
                   starts in the home folder, and <server>: alone is the home folder. When\n\
                   <to> is an existing folder (or ends with /) the copy goes inside it.\n\
-                  Files go over SFTP with a progress bar showing the speed and time left.",
+                  Uploads use rsync and resume from a partial file when a transfer is\n\
+                  interrupted (rsync must be installed on both machines). Downloads use\n\
+                  SFTP with a progress bar showing the speed and time left.",
         examples: &[
             "lssh cp web:/var/log/syslog .",
             "lssh cp -r ./site web:/srv/www",

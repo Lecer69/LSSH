@@ -716,6 +716,38 @@ impl Sftp {
         }
     }
 
+    /// The first `len` bytes (at most) of a remote file.
+    pub fn read_head(&mut self, remote: &str, len: u32) -> Result<Vec<u8>> {
+        let handle = self.open(remote, OPEN_READ, &Attrs::default())?;
+        let mut head = Vec::new();
+        let result = loop {
+            if head.len() as u32 >= len {
+                break Ok(());
+            }
+            let id = self.id();
+            let want = (len - head.len() as u32).min(CHUNK);
+            let reply = self.call(
+                Packet::new(FXP_READ, id)
+                    .bytes(&handle.0)
+                    .u64(head.len() as u64)
+                    .u32(want),
+                id,
+            );
+            match reply {
+                Ok(Reply::Data(data)) if data.is_empty() => break Ok(()),
+                Ok(Reply::Data(data)) => head.extend_from_slice(&data),
+                Ok(Reply::Status(s)) if s.code == STATUS_EOF => break Ok(()),
+                Ok(Reply::Status(s)) => break Err(s.into()),
+                Ok(other) => break Err(anyhow!("sftp: expected data, got {}", other.kind())),
+                Err(e) => return Err(e),
+            }
+        };
+        let closed = self.close(handle);
+        result?;
+        closed?;
+        Ok(head)
+    }
+
     /// Copy the local file `local` (of `size` bytes) to `remote`, creating
     /// or truncating it with mode `mode`.
     pub fn upload(
